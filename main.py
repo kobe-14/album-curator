@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""
+Album Curator – fully agentic photo curation pipeline.
+
+Pipeline:
+  1. Discover images
+  2. Agent 1 (Detective) – InsightFace + VLM scene/context
+  3. Agent 2 (Critic)    – VLM subject & aesthetic critique
+  4. Agent 3 (Director)  – phash dedup, DBSCAN moments, text-only Editor-in-Chief
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+import config
+from agents.agent_critic import CriticAgent
+from agents.agent_detective import DetectiveAgent
+from agents.agent_director import DirectorAgent
+from utils.image_utils import GeminiClient, OllamaClient, discover_images
+
+
+def load_records_from_report(report_path: Path) -> list[dict]:
+    """Rebuild Agent 1+2 photo records from an existing curation_report.json.
+
+    The report stores every field the Director needs (path, timestamp,
+    faces_present, face_count, scene, critique), so we can re-run only Agent 3
+    without repeating the slow VLM passes. Director-specific fields (phash,
+    moment_id, decisions, ...) are dropped so the Director recomputes them
+    cleanly from scratch.
+    """
+    if not report_path.is_file():
+        raise FileNotFoundError(f"Report not found: {report_path}")
+
+    with report_path.open("r", encoding="utf-8") as fh:
+        report = json.load(fh)
+
+    carry = (
+        "path",
+        "filename",
+        "timestamp",
+        "faces",
+        "faces_present",
+        "face_count",
+        "scene",
+        "critique",
+        "is_couple_only",
+    )
+    records: list[dict] = []
+    for photo in report.get("photos", []):
+        record = {key: photo[key] for key in carry if key in photo}
+        record.setdefault("faces", [])
+        records.append(record)
+    return records
+
+
+def setup_logging(level: str = config.LOG_LEVEL) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format=config.LOG_FORMAT,
+        datefmt=config.LOG_DATE_FORMAT,
+        handlers=[logging.StreamHandler(sys.stdout)],
+        force=True,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="album_curator",
+        description=(
+            "Local multi-agent photo curation pipeline "
+            "(Detective VLM → Critic VLM → Director LLM)."
+        ),
+    )
+    parser.add_argument(
+        "--input",
+        "-i",
+        type=Path,
+        help=(
+            "Path to the directory of raw photos. Required unless "
+            "--from-report is given."
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        type=Path,
+        help="Directory for curation_report.json and the curated/ hero copies.",
+    )
+    parser.add_argument(
+        "--from-report",
+        type=Path,
+        default=None,
+        help=(
+            "Skip Agents 1 & 2 and re-run only the Director on the photo "
+            "records loaded from an existing curation_report.json. Use this to "
+            "iterate on Director/Gemini tuning without re-running the VLM passes."
+        ),
+    )
+    parser.add_argument(
+        "--seed",
+        nargs="+",
+        type=Path,
+        default=None,
+        help=(
+            "One or more seed image(s) of the couple. Their faces are "
+            "registered first; album photos containing only the couple "
+            "(together or a solo of either partner, no guests) are flagged "
+            "is_couple_only and dropped. Couple + guests remain eligible."
+        ),
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Console logging verbosity (default: INFO).",
+    )
+    parser.add_argument(
+        "--ollama-model",
+        default=config.OLLAMA_MODEL,
+        help=f"Ollama vision model for Agents 1 and 2 (default: {config.OLLAMA_MODEL}).",
+    )
+    parser.add_argument(
+        "--director-provider",
+        default=config.DIRECTOR_PROVIDER,
+        choices=["ollama", "gemini"],
+        help=(
+            "Backend for the text-only Director (Agent 3) "
+            f"(default: {config.DIRECTOR_PROVIDER})."
+        ),
+    )
+    parser.add_argument(
+        "--director-model",
+        default=None,
+        help=(
+            "Text model for Agent 3. Defaults to the provider's configured "
+            f"model ({config.DIRECTOR_OLLAMA_MODEL} for ollama, "
+            f"{config.DIRECTOR_GEMINI_MODEL} for gemini)."
+        ),
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=config.OLLAMA_CHAT_ENDPOINT,
+        help=f"Ollama chat endpoint (default: {config.OLLAMA_CHAT_ENDPOINT}).",
+    )
+    return parser.parse_args(argv)
+
+
+def run_pipeline(args: argparse.Namespace) -> dict:
+    """Execute Detective → Critic → Director curation pipeline."""
+    logger = logging.getLogger("orchestrator")
+    started = time.perf_counter()
+
+    output_dir = args.output.expanduser().resolve()
+    from_report = args.from_report.expanduser().resolve() if args.from_report else None
+
+    default_director_model = (
+        config.DIRECTOR_GEMINI_MODEL
+        if args.director_provider == "gemini"
+        else config.DIRECTOR_OLLAMA_MODEL
+    )
+
+    logger.info("=" * 60)
+    logger.info("Album Curator starting")
+    logger.info("  output: %s", output_dir)
+    logger.info(
+        "  director      : %s / %s",
+        args.director_provider,
+        args.director_model or default_director_model,
+    )
+
+    if from_report:
+        logger.info("  mode  : director-only (from %s)", from_report)
+        logger.info("=" * 60)
+        if args.seed:
+            logger.warning(
+                "--seed is ignored with --from-report (Detective is skipped). "
+                "is_couple_only is reused from the report; re-run a full pipeline "
+                "with --seed to (re)compute couple tags."
+            )
+        records = load_records_from_report(from_report)
+        couple_only = sum(1 for r in records if r.get("is_couple_only"))
+        logger.info(
+            "Loaded %d photo record(s) from report (%d couple-only); "
+            "skipping Agents 1 & 2",
+            len(records),
+            couple_only,
+        )
+    else:
+        if args.input is None:
+            logger.error("--input is required unless --from-report is given.")
+            sys.exit(2)
+        input_dir = args.input.expanduser().resolve()
+        logger.info("  input : %s", input_dir)
+        logger.info("  vision model  : %s", args.ollama_model)
+        logger.info("=" * 60)
+
+        image_paths = discover_images(input_dir)
+        if not image_paths:
+            logger.error("No supported images found in %s – aborting.", input_dir)
+            sys.exit(1)
+
+        seed_paths = None
+        if args.seed:
+            seed_paths = [p.expanduser().resolve() for p in args.seed]
+            missing = [str(p) for p in seed_paths if not p.is_file()]
+            if missing:
+                logger.error("Seed image(s) not found: %s", ", ".join(missing))
+                sys.exit(2)
+            logger.info("  seeds : %s", [p.name for p in seed_paths])
+
+        ollama = OllamaClient(endpoint=args.ollama_url, model=args.ollama_model)
+
+        logger.info("--- Agent 1: Detective (VLM scene & context) ---")
+        detective = DetectiveAgent(ollama=ollama)
+        records = detective.process(image_paths, seed_paths=seed_paths)
+
+        logger.info("--- Agent 2: Critic (VLM subject & aesthetic) ---")
+        critic = CriticAgent(ollama=ollama)
+        records = critic.process(records)
+
+    logger.info(
+        "--- Agent 3: Director (text-only Editor-in-Chief, provider=%s) ---",
+        args.director_provider,
+    )
+    if args.director_provider == "gemini":
+        director_client = GeminiClient(
+            model=args.director_model or config.DIRECTOR_GEMINI_MODEL,
+        )
+    else:
+        director_client = OllamaClient(
+            endpoint=args.ollama_url,
+            model=args.director_model or config.DIRECTOR_OLLAMA_MODEL,
+        )
+    director = DirectorAgent(ollama=director_client)
+    report = director.process(records, output_dir)
+
+    elapsed = time.perf_counter() - started
+    logger.info("=" * 60)
+    logger.info(
+        "Done in %.1fs – %d pick(s) / %d discard(s) across %d moment(s)",
+        elapsed,
+        report["summary"]["picks"],
+        report["summary"]["discards"],
+        report["summary"]["moments"],
+    )
+    logger.info("Report: %s", output_dir / config.REPORT_FILENAME)
+    logger.info("Heroes: %s", output_dir / config.CURATED_SUBDIR)
+    logger.info("=" * 60)
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    setup_logging(args.log_level)
+    run_pipeline(args)
+
+
+if __name__ == "__main__":
+    main()
