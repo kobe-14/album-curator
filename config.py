@@ -30,6 +30,8 @@ _load_dotenv(Path(__file__).resolve().parent / ".env")
 # ---------------------------------------------------------------------------
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic"}
 CURATED_SUBDIR = "curated"
+INDEX_SUBDIR = "index"
+INDEX_CHECKPOINT_EVERY = 25
 REPORT_FILENAME = "curation_report.json"
 
 # ---------------------------------------------------------------------------

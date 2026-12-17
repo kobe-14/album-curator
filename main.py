@@ -22,6 +22,7 @@ import config
 from agents.agent_critic import CriticAgent
 from agents.agent_detective import DetectiveAgent
 from agents.agent_director import DirectorAgent
+from agents.face_indexer import FaceIndexer
 from utils.image_utils import GeminiClient, OllamaClient, discover_images
 
 
@@ -256,7 +257,57 @@ def run_pipeline(args: argparse.Namespace) -> dict:
     return report
 
 
+def run_index(argv: list[str]) -> None:
+    """`index` subcommand: build/update the face index for a photo folder."""
+    parser = argparse.ArgumentParser(
+        prog="album_curator index",
+        description="Detect faces in every photo and store embeddings (no VLM).",
+    )
+    parser.add_argument("--input", "-i", required=True, type=Path)
+    parser.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        type=Path,
+        help=f"Output directory; the index goes in <output>/{config.INDEX_SUBDIR}/.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args(argv)
+    setup_logging(args.log_level)
+    logger = logging.getLogger("orchestrator")
+
+    started = time.perf_counter()
+    input_dir = args.input.expanduser().resolve()
+    index_dir = args.output.expanduser().resolve() / config.INDEX_SUBDIR
+    image_paths = discover_images(input_dir)
+    if not image_paths:
+        logger.error("No supported images found in %s – aborting.", input_dir)
+        sys.exit(1)
+
+    index, stats = FaceIndexer().update(image_paths, index_dir)
+    logger.info(
+        "Index ready in %.1fs: %d photo(s), %d face(s) "
+        "(added %d, changed %d, removed %d, unchanged %d) -> %s",
+        time.perf_counter() - started,
+        len(index.photos),
+        len(index.faces),
+        stats.added,
+        stats.changed,
+        stats.removed,
+        stats.unchanged,
+        index_dir,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "index":
+        run_index(argv[1:])
+        return
     args = parse_args(argv)
     setup_logging(args.log_level)
     run_pipeline(args)
