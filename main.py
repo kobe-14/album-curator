@@ -303,10 +303,100 @@ def run_index(argv: list[str]) -> None:
     )
 
 
+def run_find(argv: list[str]) -> None:
+    """`find` subcommand: copy every photo of a person into one folder."""
+    from agents.person_finder import ReferenceError, default_name, find_person
+
+    parser = argparse.ArgumentParser(
+        prog="album_curator find",
+        description="Find all photos containing the person in the reference photo(s).",
+    )
+    parser.add_argument("--input", "-i", required=True, type=Path)
+    parser.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        type=Path,
+        help=(
+            f"Output directory; results go in <output>/{config.PEOPLE_SUBDIR}/<name>/ "
+            f"and the index in <output>/{config.INDEX_SUBDIR}/."
+        ),
+    )
+    parser.add_argument(
+        "--ref",
+        nargs="+",
+        required=True,
+        type=Path,
+        help="One or more solo reference photos of the person.",
+    )
+    parser.add_argument("--name", default=None, help="Folder name (default: the references' folder name, else a shortened first ref name).")
+    parser.add_argument(
+        "--strong",
+        type=float,
+        default=config.FIND_STRONG_THRESHOLD,
+        help=f"Score for matches/ (default: {config.FIND_STRONG_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--weak",
+        type=float,
+        default=config.FIND_WEAK_THRESHOLD,
+        help=f"Score for review/ (default: {config.FIND_WEAK_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args(argv)
+    setup_logging(args.log_level)
+    logger = logging.getLogger("orchestrator")
+
+    if args.weak > args.strong:
+        logger.error("--weak (%s) must not exceed --strong (%s).", args.weak, args.strong)
+        sys.exit(2)
+    refs = [p.expanduser().resolve() for p in args.ref]
+    missing = [str(p) for p in refs if not p.is_file()]
+    if missing:
+        logger.error("Reference photo(s) not found: %s", ", ".join(missing))
+        sys.exit(2)
+
+    started = time.perf_counter()
+    input_dir = args.input.expanduser().resolve()
+    output_dir = args.output.expanduser().resolve()
+    image_paths = discover_images(input_dir)
+    if not image_paths:
+        logger.error("No supported images found in %s – aborting.", input_dir)
+        sys.exit(1)
+
+    indexer = FaceIndexer()
+    index, _ = indexer.update(image_paths, output_dir / config.INDEX_SUBDIR)
+    name = args.name or default_name(refs)
+    try:
+        matches, person_dir = find_person(
+            index, indexer, refs, output_dir, name, strong=args.strong, weak=args.weak
+        )
+    except ReferenceError as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
+
+    strong_n = sum(1 for m in matches if m.band == "strong")
+    logger.info(
+        "Found %d match(es) and %d to review among %d photo(s) in %.1fs -> %s",
+        strong_n,
+        len(matches) - strong_n,
+        len(index.photos),
+        time.perf_counter() - started,
+        person_dir,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "index":
         run_index(argv[1:])
+        return
+    if argv and argv[0] == "find":
+        run_find(argv[1:])
         return
     args = parse_args(argv)
     setup_logging(args.log_level)
