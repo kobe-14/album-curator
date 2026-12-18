@@ -69,6 +69,7 @@ class FaceIndex:
         faces: Optional[list[dict[str, Any]]] = None,
         embeddings: Optional[np.ndarray] = None,
     ) -> None:
+        self._rows_by_path: Optional[dict[str, list[int]]] = None
         self.model = model
         self.det_size = tuple(det_size)
         self.photos = photos or []
@@ -136,6 +137,26 @@ class FaceIndex:
             faces=faces,
             embeddings=embeddings,
         )
+
+    # -- queries -----------------------------------------------------------
+
+    def faces_for(self, path: Path) -> Optional[list[tuple[np.ndarray, list[float], float]]]:
+        """``(embedding, bbox, det_score)`` per face of an indexed photo, else None."""
+        if self._rows_by_path is None:
+            rows_by_photo: dict[int, list[int]] = {}
+            for row, face in enumerate(self.faces):
+                rows_by_photo.setdefault(face["photo_index"], []).append(row)
+            self._rows_by_path = {
+                photo["path"]: rows_by_photo.get(idx, [])
+                for idx, photo in enumerate(self.photos)
+            }
+        rows = self._rows_by_path.get(str(Path(path).resolve()))
+        if rows is None:
+            return None
+        return [
+            (self.embeddings[r], self.faces[r]["bbox"], self.faces[r]["det_score"])
+            for r in rows
+        ]
 
     # -- helpers -----------------------------------------------------------
 

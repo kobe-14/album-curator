@@ -117,6 +117,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-index",
+        action="store_true",
+        help=(
+            "Do not build/use the face index; detect faces live per photo "
+            "(the pre-index behaviour)."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default=config.LOG_LEVEL,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -218,8 +226,25 @@ def run_pipeline(args: argparse.Namespace) -> dict:
 
         ollama = OllamaClient(endpoint=args.ollama_url, model=args.ollama_model)
 
+        indexer = FaceIndexer()
+        face_index = None
+        if not args.no_index:
+            logger.info("--- Face index (reused by the Detective) ---")
+            face_index, stats = indexer.update(
+                image_paths, output_dir / config.INDEX_SUBDIR
+            )
+            logger.info(
+                "Index: %d photo(s), %d face(s) (%d new/changed, %d unchanged)",
+                len(face_index.photos),
+                len(face_index.faces),
+                stats.processed,
+                stats.unchanged,
+            )
+
         logger.info("--- Agent 1: Detective (VLM scene & context) ---")
-        detective = DetectiveAgent(ollama=ollama)
+        detective = DetectiveAgent(
+            ollama=ollama, face_index=face_index, indexer=indexer
+        )
         records = detective.process(image_paths, seed_paths=seed_paths)
 
         logger.info("--- Agent 2: Critic (VLM subject & aesthetic) ---")
@@ -398,6 +423,8 @@ def main(argv: list[str] | None = None) -> None:
     if argv and argv[0] == "find":
         run_find(argv[1:])
         return
+    if argv and argv[0] == "curate":
+        argv = argv[1:]
     args = parse_args(argv)
     setup_logging(args.log_level)
     run_pipeline(args)
