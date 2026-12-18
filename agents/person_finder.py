@@ -18,7 +18,7 @@ from typing import Any, Optional
 import numpy as np
 
 import config
-from agents.face_indexer import FaceIndex, FaceIndexer
+from agents.face_indexer import FaceIndex, FaceIndexer, FaceModelError
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,13 @@ def _normalise(vec: np.ndarray) -> np.ndarray:
 
 def load_reference(indexer: FaceIndexer, path: Path) -> Optional[np.ndarray]:
     """Embedding of the single face in ``path``; None (with a warning) if unusable."""
-    faces = indexer.detect(path)
+    try:
+        faces = indexer.detect(path)
+    except FaceModelError:
+        raise
+    except Exception as exc:
+        logger.warning("Reference %s: %s; skipping.", path.name, exc)
+        return None
     if not faces:
         logger.warning("Reference %s: no face found; skipping.", path.name)
         return None
@@ -224,6 +230,19 @@ def write_matches_json(
     return out
 
 
+def reference_query(
+    indexer: FaceIndexer, reference_paths: list[Path]
+) -> tuple[np.ndarray, list[str]]:
+    """Query vector from the usable references, plus the names of those used."""
+    embeddings, used = [], []
+    for ref in reference_paths:
+        emb = load_reference(indexer, ref)
+        if emb is not None:
+            embeddings.append(emb)
+            used.append(ref.name)
+    return build_query(embeddings, used), used
+
+
 def find_person(
     index: FaceIndex,
     indexer: FaceIndexer,
@@ -232,20 +251,25 @@ def find_person(
     name: str,
     strong: float = config.FIND_STRONG_THRESHOLD,
     weak: float = config.FIND_WEAK_THRESHOLD,
+    allowed_paths: Optional[set[str]] = None,
+    subdir: Optional[str] = None,
 ) -> tuple[list[PhotoMatch], Path]:
-    """Run a full find against an up-to-date index; returns (matches, person_dir)."""
+    """Run a find against an up-to-date index; returns (matches, result_dir).
+
+    ``allowed_paths`` limits the results to those photos (the index itself is
+    untouched). ``subdir`` writes into ``people/<name>/<subdir>/``, so a
+    restricted run does not overwrite a full one.
+    """
     if weak > strong:
         raise ValueError(f"weak threshold ({weak}) must not exceed strong ({strong}).")
-    embeddings, used = [], []
-    for ref in reference_paths:
-        emb = load_reference(indexer, ref)
-        if emb is not None:
-            embeddings.append(emb)
-            used.append(ref.name)
-    query = build_query(embeddings, used)
+    query, used = reference_query(indexer, reference_paths)
 
     matches = score_photos(index, query, strong=strong, weak=weak)
+    if allowed_paths is not None:
+        matches = [m for m in matches if m.path in allowed_paths]
     person_dir = output_dir / config.PEOPLE_SUBDIR / safe_name(name)
+    if subdir:
+        person_dir = person_dir / subdir
     copied = copy_matches(matches, person_dir)
     write_matches_json(person_dir, name, matches, copied, used, strong, weak)
     return matches, person_dir

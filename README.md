@@ -206,6 +206,23 @@ python main.py \
 
 This skips the slow vision passes (Agents 1–2) and re-curates from the saved report. Tweaking the Director's rules or switching its model then takes minutes instead of hours.
 
+### Find one person's photos
+
+```bash
+# Copy every photo of a person into <output>/people/<name>/{matches,review}/
+python main.py find -i /path/to/photos -o /path/to/output --ref me1.jpg me2.jpg --name Alice
+
+# After curating: search only the picks -> people/<name>/from_curated/
+python main.py find -i /path/to/photos -o /path/to/output --ref me1.jpg --curated-only
+
+# Curate only that person's photos -> people/<name>/album/
+python main.py curate -i /path/to/photos -o /path/to/output --person me1.jpg me2.jpg
+```
+
+`find`, `index` and `curate` save face embeddings (biometric data) in `<output>/index/`. Remove that folder before sharing the output folder. `curate --no-index` skips it.
+
+Reference photos must be solo (exactly one face). `matches/` holds confident matches and `review/` holds "maybe" ones. `curate --person` uses only confident matches unless you add `--include-review`.
+
 ---
 
 ## Seed photos (the couple)
@@ -243,6 +260,10 @@ This skips the slow vision passes (Agents 1–2) and re-curates from the saved r
 | `--output, -o` | Output directory for `curation_report.json` and `curated/`. **Required.** | — |
 | `--from-report` | Skip Agents 1–2 and re-run only the Director from an existing report. | none |
 | `--seed` | One or more reference images of the couple (repeatable / space-separated). | none |
+| `--person` | Solo reference photo(s); curate only that person's photos. Not with `--from-report` or `--no-index`. | none |
+| `--name` | With `--person`: folder name under `people/`. | from references |
+| `--include-review` | With `--person`: also curate the "maybe" matches. | off |
+| `--no-index` | Detect faces live and do not build or use the face index. | off |
 | `--director-provider` | Backend for the Director: `ollama` or `gemini`. | `gemini` |
 | `--director-model` | Text model for the Director. Overrides the provider default. | provider default |
 | `--ollama-model` | Ollama vision model for Agents 1 and 2. | `qwen3-vl:8b` |

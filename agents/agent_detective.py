@@ -10,7 +10,7 @@ import numpy as np
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import config
-from agents.face_indexer import FaceIndex, FaceIndexer
+from agents.face_indexer import FaceIndex, FaceIndexer, ImageLoadError
 from utils.image_utils import (
     OllamaClient,
     extract_exif_timestamp,
@@ -116,7 +116,11 @@ class DetectiveAgent:
         """Faces for *path*: read from the face index when present, else detect live."""
         found = self.face_index.faces_for(path) if self.face_index else None
         if found is None:
-            found = self.indexer.detect(path)
+            try:
+                found = self.indexer.detect(path)
+            except ImageLoadError as exc:
+                logger.warning("%s", exc)
+                found = []  # the scene pass may still be able to read it
 
         results: list[dict[str, Any]] = []
         for embedding, bbox, det_score in found:

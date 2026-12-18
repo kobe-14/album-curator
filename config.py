@@ -40,6 +40,8 @@ REPORT_FILENAME = "curation_report.json"
 # ---------------------------------------------------------------------------
 PEOPLE_SUBDIR = "people"
 MATCHES_FILENAME = "matches.json"
+PERSON_ALBUM_SUBDIR = "album"  # curate --person
+PERSON_FROM_CURATED_SUBDIR = "from_curated"  # find --curated-only
 FIND_STRONG_THRESHOLD = 0.50  # >= -> matches/
 FIND_WEAK_THRESHOLD = 0.38  # >= and < STRONG -> review/
 FIND_MIN_DET_SCORE = 0.60  # ignore low-confidence detections

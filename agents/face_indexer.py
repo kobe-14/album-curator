@@ -37,12 +37,21 @@ def _normalise(vec: np.ndarray) -> np.ndarray:
     return vec / norm if norm > 0 else vec
 
 
+class ImageLoadError(RuntimeError):
+    """A photo could not be read, so its faces are unknown (not zero)."""
+
+
+class FaceModelError(RuntimeError):
+    """InsightFace could not be initialised; no photo can be processed."""
+
+
 @dataclass
 class UpdateStats:
     added: int = 0
     changed: int = 0
     removed: int = 0
     unchanged: int = 0
+    failed: int = 0
 
     @property
     def processed(self) -> int:
@@ -230,7 +239,7 @@ class FaceIndexer:
         try:
             from insightface.app import FaceAnalysis
         except ImportError as exc:
-            raise ImportError(
+            raise FaceModelError(
                 "insightface is required. Install via: pip install insightface onnxruntime"
             ) from exc
         logger.info(
@@ -238,19 +247,22 @@ class FaceIndexer:
             self.model_name,
             self.providers,
         )
-        app = FaceAnalysis(name=self.model_name, providers=self.providers)
-        app.prepare(ctx_id=0, det_size=self.det_size)
+        try:
+            app = FaceAnalysis(name=self.model_name, providers=self.providers)
+            app.prepare(ctx_id=0, det_size=self.det_size)
+        except Exception as exc:
+            raise FaceModelError(f"Could not initialise InsightFace: {exc}") from exc
         self._face_app = app
         return app
 
     def detect(self, path: Path) -> list[tuple[np.ndarray, list[float], float]]:
         """Return ``(normalised_embedding, bbox, det_score)`` for each face.
 
-        An unreadable image yields an empty list. Overridden in tests.
+        Raises :class:`ImageLoadError` for an unreadable image. Overridden in tests.
         """
         image = load_image_bgr(path)
         if image is None:
-            return []
+            raise ImageLoadError(f"Could not read image: {path}")
         results = []
         for face in self._ensure_face_app().get(image):
             embedding = getattr(face, "embedding", None)
@@ -281,7 +293,10 @@ class FaceIndexer:
     def update(
         self, image_paths: list[Path], index_dir: Path
     ) -> tuple[FaceIndex, UpdateStats]:
-        """Bring the on-disk index in line with ``image_paths`` and save it."""
+        """Bring the on-disk index in line with ``image_paths`` and save it.
+
+        A photo that fails is logged and left out, so the next run retries it.
+        """
         stats = UpdateStats()
         existing = FaceIndex.load(index_dir)
         if existing is not None and (
@@ -303,7 +318,12 @@ class FaceIndexer:
         done: dict[str, _Entry] = {}
         todo: list[tuple[str, Path, float, int, bool]] = []
         for key, path in current.items():
-            st = path.stat()
+            try:
+                st = path.stat()
+            except OSError as exc:
+                logger.warning("Skipping %s: %s", path.name, exc)
+                stats.failed += 1
+                continue
             prev = old.get(key)
             if (
                 prev is not None
@@ -327,7 +347,14 @@ class FaceIndexer:
             return FaceIndex._from_entries(self.model_name, self.det_size, ordered)
 
         for n, (key, path, mtime, size, was_indexed) in enumerate(todo, start=1):
-            done[key] = self._process(path, mtime, size)
+            try:
+                done[key] = self._process(path, mtime, size)
+            except FaceModelError:
+                raise
+            except Exception as exc:
+                logger.warning("[%d/%d] %s: skipped (%s)", n, len(todo), path.name, exc)
+                stats.failed += 1
+                continue
             if was_indexed:
                 stats.changed += 1
             else:
@@ -341,6 +368,13 @@ class FaceIndexer:
             )
             if self.checkpoint_every and n % self.checkpoint_every == 0 and n < len(todo):
                 snapshot().save(index_dir)
+
+        if stats.failed:
+            logger.warning(
+                "%d photo(s) could not be processed and are not in the index; "
+                "they will be retried next run.",
+                stats.failed,
+            )
 
         index = snapshot()
         if todo or stats.removed or existing is None:
