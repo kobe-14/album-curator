@@ -209,6 +209,10 @@ This skips the slow vision passes (Agents 1–2) and re-curates from the saved r
 ### Find one person's photos
 
 ```bash
+# Optional: build or refresh the face index ahead of time (no Ollama or Gemini).
+# find and curate do this themselves; only new or changed photos are processed.
+python main.py index -i /path/to/photos -o /path/to/output
+
 # Copy every photo of a person into <output>/people/<name>/{matches,review}/
 python main.py find -i /path/to/photos -o /path/to/output --ref me1.jpg me2.jpg --name Alice
 
