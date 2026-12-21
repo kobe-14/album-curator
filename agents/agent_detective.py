@@ -10,11 +10,11 @@ import numpy as np
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import config
+from agents.face_indexer import FaceIndex, FaceIndexer, ImageLoadError
 from utils.image_utils import (
     OllamaClient,
     extract_exif_timestamp,
     image_to_base64,
-    load_image_bgr,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,8 @@ class DetectiveAgent:
         det_size: tuple[int, int] = config.INSIGHTFACE_DET_SIZE,
         face_similarity_threshold: float = config.FACE_SIMILARITY_THRESHOLD,
         max_edge: int = config.VLM_MAX_EDGE,
+        face_index: Optional[FaceIndex] = None,
+        indexer: Optional[FaceIndexer] = None,
     ) -> None:
         self.ollama = ollama or OllamaClient()
         self.model_name = model_name
@@ -77,30 +79,12 @@ class DetectiveAgent:
         self.det_size = det_size
         self.face_similarity_threshold = face_similarity_threshold
         self.max_edge = max_edge
-        self._face_app = None
+        self.face_index = face_index
+        self.indexer = indexer or FaceIndexer(
+            model_name=model_name, providers=self.providers, det_size=det_size
+        )
         self._subject_centroids: list[np.ndarray] = []
         self.couple_subject_tags: set[str] = set()
-
-    def _ensure_face_app(self) -> Any:
-        if self._face_app is not None:
-            return self._face_app
-
-        try:
-            from insightface.app import FaceAnalysis
-        except ImportError as exc:
-            raise ImportError(
-                "insightface is required. Install via: pip install insightface onnxruntime"
-            ) from exc
-
-        logger.info(
-            "Initialising InsightFace model=%s providers=%s",
-            self.model_name,
-            self.providers,
-        )
-        app = FaceAnalysis(name=self.model_name, providers=self.providers)
-        app.prepare(ctx_id=0, det_size=self.det_size)
-        self._face_app = app
-        return app
 
     def _assign_subject(self, embedding: np.ndarray) -> str:
         emb = embedding.astype(np.float64)
@@ -129,31 +113,24 @@ class DetectiveAgent:
         return f"Subject_{new_idx}"
 
     def _detect_faces(self, path: Path) -> list[dict[str, Any]]:
-        image = load_image_bgr(path)
-        if image is None:
-            return []
+        """Faces for *path*: read from the face index when present, else detect live."""
+        found = self.face_index.faces_for(path) if self.face_index else None
+        if found is None:
+            try:
+                found = self.indexer.detect(path)
+            except ImageLoadError as exc:
+                logger.warning("%s", exc)
+                found = []  # the scene pass may still be able to read it
 
-        app = self._ensure_face_app()
-        faces = app.get(image)
         results: list[dict[str, Any]] = []
-
-        for face in faces:
-            embedding = getattr(face, "embedding", None)
-            if embedding is None:
-                continue
-
-            bbox = face.bbox.astype(float).tolist() if hasattr(face, "bbox") else []
-            det_score = float(getattr(face, "det_score", 0.0))
-            subject = self._assign_subject(np.asarray(embedding))
-
+        for embedding, bbox, det_score in found:
             results.append(
                 {
-                    "subject_tag": subject,
+                    "subject_tag": self._assign_subject(np.asarray(embedding)),
                     "bbox": bbox,
-                    "det_score": round(det_score, 4),
+                    "det_score": round(float(det_score), 4),
                 }
             )
-
         return results
 
     def register_seeds(self, seed_paths: list[Path]) -> set[str]:

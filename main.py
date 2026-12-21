@@ -22,6 +22,7 @@ import config
 from agents.agent_critic import CriticAgent
 from agents.agent_detective import DetectiveAgent
 from agents.agent_director import DirectorAgent
+from agents.face_indexer import FaceIndex, FaceIndexer
 from utils.image_utils import GeminiClient, OllamaClient, discover_images
 
 
@@ -116,6 +117,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--person",
+        nargs="+",
+        type=Path,
+        default=None,
+        metavar="REF",
+        help=(
+            "Solo reference photo(s): curate only photos of this person. Results "
+            f"go in <output>/{config.PEOPLE_SUBDIR}/<name>/{config.PERSON_ALBUM_SUBDIR}/."
+        ),
+    )
+    parser.add_argument(
+        "--name",
+        default=None,
+        help="With --person: the person's folder name (default: as for find).",
+    )
+    parser.add_argument(
+        "--include-review",
+        action="store_true",
+        help="With --person: also curate the 'maybe' (review band) photos.",
+    )
+    parser.add_argument(
+        "--no-index",
+        action="store_true",
+        help=(
+            "Do not build/use the face index; detect faces live per photo "
+            "(the pre-index behaviour)."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default=config.LOG_LEVEL,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -149,7 +179,60 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=config.OLLAMA_CHAT_ENDPOINT,
         help=f"Ollama chat endpoint (default: {config.OLLAMA_CHAT_ENDPOINT}).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.person:
+        if args.no_index:
+            parser.error("--person needs the face index; remove --no-index.")
+        if args.from_report:
+            parser.error("--person cannot be combined with --from-report.")
+    elif args.name or args.include_review:
+        parser.error("--name and --include-review require --person.")
+    return args
+
+
+def resolve_references(paths: list[Path]) -> list[Path]:
+    """Resolve reference photo paths, exiting if any is missing."""
+    refs = [p.expanduser().resolve() for p in paths]
+    missing = [str(p) for p in refs if not p.is_file()]
+    if missing:
+        logging.getLogger("orchestrator").error(
+            "Reference photo(s) not found: %s", ", ".join(missing)
+        )
+        sys.exit(2)
+    return refs
+
+
+def select_person_photos(
+    image_paths: list[Path],
+    index: FaceIndex,
+    indexer: FaceIndexer,
+    refs: list[Path],
+    include_review: bool,
+) -> list[Path]:
+    """The photos (in their original order) that contain the referenced person."""
+    from agents.person_finder import STRONG, ReferenceError, reference_query, score_photos
+
+    logger = logging.getLogger("orchestrator")
+    try:
+        query, _ = reference_query(indexer, refs)
+    except ReferenceError as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
+    wanted = {
+        m.path
+        for m in score_photos(index, query)
+        if include_review or m.band == STRONG
+    }
+    selected = [p for p in image_paths if str(p.resolve()) in wanted]
+    if not selected:
+        logger.error("No photos of this person found – aborting.")
+        sys.exit(1)
+    logger.info(
+        "Curating %d of %d photo(s) containing the person",
+        len(selected),
+        len(image_paths),
+    )
+    return selected
 
 
 def run_pipeline(args: argparse.Namespace) -> dict:
@@ -215,10 +298,43 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                 sys.exit(2)
             logger.info("  seeds : %s", [p.name for p in seed_paths])
 
+        refs = resolve_references(args.person) if args.person else None
+
         ollama = OllamaClient(endpoint=args.ollama_url, model=args.ollama_model)
 
+        indexer = FaceIndexer()
+        face_index = None
+        if not args.no_index:
+            logger.info("--- Face index (reused by the Detective) ---")
+            face_index, stats = indexer.update(
+                image_paths, output_dir / config.INDEX_SUBDIR
+            )
+            logger.info(
+                "Index: %d photo(s), %d face(s) (%d new/changed, %d unchanged)",
+                len(face_index.photos),
+                len(face_index.faces),
+                stats.processed,
+                stats.unchanged,
+            )
+
+        if refs:
+            from agents.person_finder import default_name, safe_name
+
+            # Filter only after indexing the whole folder: update() prunes
+            # any photo it is not given.
+            image_paths = select_person_photos(
+                image_paths, face_index, indexer, refs, args.include_review
+            )
+            name = safe_name(args.name or default_name(refs))
+            output_dir = (
+                output_dir / config.PEOPLE_SUBDIR / name / config.PERSON_ALBUM_SUBDIR
+            )
+            logger.info("Person album: %s", output_dir)
+
         logger.info("--- Agent 1: Detective (VLM scene & context) ---")
-        detective = DetectiveAgent(ollama=ollama)
+        detective = DetectiveAgent(
+            ollama=ollama, face_index=face_index, indexer=indexer
+        )
         records = detective.process(image_paths, seed_paths=seed_paths)
 
         logger.info("--- Agent 2: Critic (VLM subject & aesthetic) ---")
@@ -256,7 +372,187 @@ def run_pipeline(args: argparse.Namespace) -> dict:
     return report
 
 
+def run_index(argv: list[str]) -> None:
+    """`index` subcommand: build/update the face index for a photo folder."""
+    parser = argparse.ArgumentParser(
+        prog="album_curator index",
+        description="Detect faces in every photo and store embeddings (no VLM).",
+    )
+    parser.add_argument("--input", "-i", required=True, type=Path)
+    parser.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        type=Path,
+        help=f"Output directory; the index goes in <output>/{config.INDEX_SUBDIR}/.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args(argv)
+    setup_logging(args.log_level)
+    logger = logging.getLogger("orchestrator")
+
+    started = time.perf_counter()
+    input_dir = args.input.expanduser().resolve()
+    index_dir = args.output.expanduser().resolve() / config.INDEX_SUBDIR
+    image_paths = discover_images(input_dir)
+    if not image_paths:
+        logger.error("No supported images found in %s – aborting.", input_dir)
+        sys.exit(1)
+
+    index, stats = FaceIndexer().update(image_paths, index_dir)
+    logger.info(
+        "Index ready in %.1fs: %d photo(s), %d face(s) "
+        "(added %d, changed %d, removed %d, unchanged %d) -> %s",
+        time.perf_counter() - started,
+        len(index.photos),
+        len(index.faces),
+        stats.added,
+        stats.changed,
+        stats.removed,
+        stats.unchanged,
+        index_dir,
+    )
+
+
+def load_picked_paths(report_path: Path) -> set[str]:
+    """Resolved paths of the photos a curation report marked as picks."""
+    with report_path.open("r", encoding="utf-8") as fh:
+        report = json.load(fh)
+    return {
+        str(Path(photo["path"]).resolve())
+        for photo in report.get("photos", [])
+        if photo.get("decision") == "pick"
+    }
+
+
+def run_find(argv: list[str]) -> None:
+    """`find` subcommand: copy every photo of a person into one folder."""
+    from agents.person_finder import ReferenceError, default_name, find_person
+
+    parser = argparse.ArgumentParser(
+        prog="album_curator find",
+        description="Find all photos containing the person in the reference photo(s).",
+    )
+    parser.add_argument("--input", "-i", required=True, type=Path)
+    parser.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        type=Path,
+        help=(
+            f"Output directory; results go in <output>/{config.PEOPLE_SUBDIR}/<name>/ "
+            f"and the index in <output>/{config.INDEX_SUBDIR}/."
+        ),
+    )
+    parser.add_argument(
+        "--ref",
+        nargs="+",
+        required=True,
+        type=Path,
+        help="One or more solo reference photos of the person.",
+    )
+    parser.add_argument("--name", default=None, help="Folder name (default: the references' folder name, else a shortened first ref name).")
+    parser.add_argument(
+        "--curated-only",
+        action="store_true",
+        help=(
+            f"Search only the picks in <output>/{config.REPORT_FILENAME}; results "
+            f"go in <output>/{config.PEOPLE_SUBDIR}/<name>/{config.PERSON_FROM_CURATED_SUBDIR}/."
+        ),
+    )
+    parser.add_argument(
+        "--strong",
+        type=float,
+        default=config.FIND_STRONG_THRESHOLD,
+        help=f"Score for matches/ (default: {config.FIND_STRONG_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--weak",
+        type=float,
+        default=config.FIND_WEAK_THRESHOLD,
+        help=f"Score for review/ (default: {config.FIND_WEAK_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args(argv)
+    setup_logging(args.log_level)
+    logger = logging.getLogger("orchestrator")
+
+    if args.weak > args.strong:
+        logger.error("--weak (%s) must not exceed --strong (%s).", args.weak, args.strong)
+        sys.exit(2)
+    refs = resolve_references(args.ref)
+
+    started = time.perf_counter()
+    input_dir = args.input.expanduser().resolve()
+    output_dir = args.output.expanduser().resolve()
+    image_paths = discover_images(input_dir)
+    if not image_paths:
+        logger.error("No supported images found in %s – aborting.", input_dir)
+        sys.exit(1)
+
+    picked = None
+    if args.curated_only:
+        report_path = output_dir / config.REPORT_FILENAME
+        if not report_path.is_file():
+            logger.error("No curation report at %s; run curate first.", report_path)
+            sys.exit(2)
+        picked = load_picked_paths(report_path)
+        outside = picked - {str(p.resolve()) for p in image_paths}
+        if outside:
+            logger.warning(
+                "%d curated pick(s) are not in %s and will not be searched.",
+                len(outside),
+                input_dir,
+            )
+
+    indexer = FaceIndexer()
+    index, _ = indexer.update(image_paths, output_dir / config.INDEX_SUBDIR)
+    name = args.name or default_name(refs)
+    try:
+        matches, person_dir = find_person(
+            index,
+            indexer,
+            refs,
+            output_dir,
+            name,
+            strong=args.strong,
+            weak=args.weak,
+            allowed_paths=picked,
+            subdir=config.PERSON_FROM_CURATED_SUBDIR if args.curated_only else None,
+        )
+    except ReferenceError as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
+
+    strong_n = sum(1 for m in matches if m.band == "strong")
+    logger.info(
+        "Found %d match(es) and %d to review among %d photo(s) in %.1fs -> %s",
+        strong_n,
+        len(matches) - strong_n,
+        len(index.photos) if picked is None else len(picked - outside),
+        time.perf_counter() - started,
+        person_dir,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "index":
+        run_index(argv[1:])
+        return
+    if argv and argv[0] == "find":
+        run_find(argv[1:])
+        return
+    if argv and argv[0] == "curate":
+        argv = argv[1:]
     args = parse_args(argv)
     setup_logging(args.log_level)
     run_pipeline(args)

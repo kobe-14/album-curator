@@ -56,7 +56,10 @@ def extract_exif_timestamp(path: Path) -> Optional[str]:
     """
     try:
         with Image.open(path) as img:
-            exif = img._getexif()
+            # getexif() exists for every format; _getexif() is missing on
+            # BMP/TIFF. DateTimeOriginal lives in the Exif sub-IFD (0x8769).
+            base = img.getexif()
+            exif = {**base, **base.get_ifd(0x8769)}
             if not exif:
                 return None
 
@@ -76,7 +79,7 @@ def extract_exif_timestamp(path: Path) -> Optional[str]:
 
             dt = datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
             return dt.isoformat()
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, SyntaxError) as exc:
         logger.debug("EXIF timestamp unavailable for %s: %s", path, exc)
         return None
 

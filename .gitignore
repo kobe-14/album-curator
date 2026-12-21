@@ -24,7 +24,14 @@ env/
 # Pipeline outputs
 curated/
 curation_report.json
+# Face index is biometric data: keep local
+index/
+people/
+matches.json
 _scratch_v4/
 
 # Blog draft (not part of the repo)
 BLOG.md
+
+# Local planning docs
+docs/

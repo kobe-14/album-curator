@@ -30,7 +30,22 @@ _load_dotenv(Path(__file__).resolve().parent / ".env")
 # ---------------------------------------------------------------------------
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic"}
 CURATED_SUBDIR = "curated"
+INDEX_SUBDIR = "index"
+INDEX_CHECKPOINT_EVERY = 25
 REPORT_FILENAME = "curation_report.json"
+
+# ---------------------------------------------------------------------------
+# Find-person (cosine similarity on L2-normalised embeddings). The thresholds
+# are starting guesses: tune them on a folder with known ground truth.
+# ---------------------------------------------------------------------------
+PEOPLE_SUBDIR = "people"
+MATCHES_FILENAME = "matches.json"
+PERSON_ALBUM_SUBDIR = "album"  # curate --person
+PERSON_FROM_CURATED_SUBDIR = "from_curated"  # find --curated-only
+FIND_STRONG_THRESHOLD = 0.50  # >= -> matches/
+FIND_WEAK_THRESHOLD = 0.38  # >= and < STRONG -> review/
+FIND_MIN_DET_SCORE = 0.60  # ignore low-confidence detections
+FIND_MIN_FACE_PX = 40  # ignore faces whose shorter bbox side is smaller
 
 # ---------------------------------------------------------------------------
 # Ollama
